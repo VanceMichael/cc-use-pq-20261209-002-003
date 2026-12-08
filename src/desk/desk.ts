@@ -43,7 +43,7 @@ export class CollectionDesk {
     return this.db.read(() => {
       const loan = this.catalogue.loan(id);
       const surveys = this.intake.timeline(id);
-      const latest = surveys.findLast(survey => survey.phase === 'return');
+      const latest = surveys.findLast(survey => survey.phase === 'return' && survey.supplements === null);
       const assessment = latest ? this.conservation.get(latest.id) : null;
       const handoff = this.db.query.prepare(
         'SELECT id,issued_at AS issuedAt FROM handoffs WHERE object_id=?',

@@ -69,6 +69,13 @@ export class Reader {
     return result;
   }
 
+  peek(): number {
+    if (!this.remaining) {
+      throw new DeskFault('invalid', 'truncated field', this.offset);
+    }
+    return this.bytes[this.position];
+  }
+
   byte(): number {
     return this.take(1).readUInt8();
   }

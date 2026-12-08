@@ -63,15 +63,23 @@ export class Custody {
         throw new DeskFault('forbidden', 'handoff participants do not match custody and ownership');
       }
       const latest = this.db.query.prepare(`SELECT id, observed_at, fingerprint FROM surveys
-        WHERE object_id=? AND phase='return' ORDER BY observed_at DESC LIMIT 1`).get(loan.id);
+        WHERE object_id=? AND phase='return' AND supplements IS NULL ORDER BY observed_at DESC LIMIT 1`)
+        .get(loan.id);
       if (!latest || latest.id !== request.surveyId) {
         throw new DeskFault('conflict', 'handoff must use the latest return survey');
       }
       const assessment = this.conservation.get(request.surveyId);
+      if (assessment.state === 'incomplete') {
+        throw new DeskFault('conflict', 'open measurement gaps block handoff');
+      }
       if (assessment.state === 'hold') {
         throw new DeskFault('conflict', 'outstanding conservation review blocks handoff');
       }
-      const earliest = Math.max(Number(latest.observed_at), assessment.clearance?.decidedAt ?? 0);
+      const lastEvidence = this.db.query.prepare(
+        "SELECT MAX(observed_at) AS last FROM surveys WHERE object_id=? AND phase='return'",
+      ).get(loan.id);
+      const earliest = Math.max(Number(lastEvidence?.last ?? latest.observed_at),
+        assessment.clearance?.decidedAt ?? 0);
       if (request.issuedAt < earliest || request.issuedAt > loan.dueAt) {
         throw new DeskFault('conflict', 'handoff is outside the authorized time window');
       }

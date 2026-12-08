@@ -17,6 +17,7 @@ export interface Survey {
   instrument: string;
   phase: Phase;
   observedAt: number;
+  supplements?: string;
   readings: Reading[];
 }
 
@@ -43,7 +44,7 @@ function header(survey: Survey): Buffer {
   return writer.finish();
 }
 
-function readHeader(reader: Reader): Omit<Survey, 'readings'> {
+function readHeader(reader: Reader): Omit<Survey, 'readings' | 'supplements'> {
   if (reader.byte() !== 1) {
     throw new DeskFault('invalid', 'first survey record must be the header', reader.offset - 1);
   }
@@ -58,6 +59,22 @@ function readHeader(reader: Reader): Omit<Survey, 'readings'> {
   const observedAt = reader.time();
   reader.end();
   return { id, objectId, institution, instrument, phase: phase === 1 ? 'arrival' : 'return', observedAt };
+}
+
+function packSupplement(surveyId: string): Buffer {
+  const writer = new Writer();
+  writer.byte(3);
+  writer.string(token(surveyId, 'survey id'), 'survey id', 40);
+  return writer.finish();
+}
+
+function unpackSupplement(reader: Reader): string {
+  if (reader.byte() !== 3) {
+    throw new DeskFault('invalid', 'unexpected record in survey body', reader.offset - 1);
+  }
+  const surveyId = token(reader.string('survey id', 40), 'survey id');
+  reader.end();
+  return surveyId;
 }
 
 function packReading(reading: Reading): Buffer {
@@ -103,14 +120,32 @@ function unique(readings: readonly Reading[]): void {
 
 export function encodeSurvey(survey: Survey): Buffer {
   unique(survey.readings);
-  return encodeEnvelope('survey', [header(survey), ...survey.readings.map(packReading)]);
+  const records = [header(survey)];
+  if (survey.supplements !== undefined) {
+    if (survey.phase !== 'return') {
+      throw new DeskFault('invalid', 'only return surveys can supplement an earlier survey');
+    }
+    records.push(packSupplement(survey.supplements));
+  }
+  return encodeEnvelope('survey', [...records, ...survey.readings.map(packReading)]);
 }
 
 export function decodeSurvey(bytes: Buffer): DecodedSurvey {
   const { records, fingerprint } = decodeEnvelope(bytes, 'survey');
   const [first, ...tail] = records;
   const survey = readHeader(first);
+  let supplements: string | undefined;
+  if (tail.length && tail[0].peek() === 3) {
+    supplements = unpackSupplement(tail.shift() as Reader);
+  }
+  if (supplements !== undefined && survey.phase !== 'return') {
+    throw new DeskFault('invalid', 'only return surveys can supplement an earlier survey');
+  }
   const readings = tail.map(unpackReading);
   unique(readings);
-  return { ...survey, readings, fingerprint };
+  const decoded: DecodedSurvey = { ...survey, readings, fingerprint };
+  if (supplements !== undefined) {
+    decoded.supplements = supplements;
+  }
+  return decoded;
 }

@@ -25,6 +25,14 @@ export const meter: Instrument = {
   widthMax: 1000,
   moistureMax: 250,
 };
+export const probe: Instrument = {
+  id: 'PROBE-B',
+  institution: 'HOST',
+  validFrom: 50,
+  validUntil: 950,
+  widthMax: 1000,
+  moistureMax: 250,
+};
 export const arrival: Survey = {
   id: 'ARR-1',
   objectId: 'DRUM-17',
@@ -64,6 +72,7 @@ export function setup(location = ':memory:'): CollectionDesk {
   desk.catalogue.registerInstitution({ id: 'OWNER', displayName: '出借馆' });
   desk.catalogue.registerInstitution({ id: 'HOST', displayName: '展出馆' });
   desk.catalogue.registerInstrument(meter);
+  desk.catalogue.registerInstrument(probe);
   desk.catalogue.addLoan(plan);
   return desk;
 }
@@ -76,5 +85,25 @@ export function heldSurvey(): Survey {
   return {
     ...returned,
     readings: [{ zone: 'RIM', metric: 'width', value: 173 }, ...returned.readings.slice(1)],
+  };
+}
+
+export function partialReturn(overrides: Partial<Survey> = {}): Survey {
+  return {
+    ...returned,
+    readings: returned.readings.filter(row => row.zone !== 'BASE'),
+    ...overrides,
+  };
+}
+
+export function supplement(overrides: Partial<Survey> = {}): Survey {
+  return {
+    ...returned,
+    id: 'SUP-1',
+    instrument: probe.id,
+    observedAt: 430,
+    supplements: returned.id,
+    readings: [{ zone: 'BASE', metric: 'width', value: 23 }],
+    ...overrides,
   };
 }

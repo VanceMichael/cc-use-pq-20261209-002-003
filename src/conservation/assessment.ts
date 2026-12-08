@@ -13,12 +13,19 @@ export interface Comparison {
   requiresReview: boolean;
 }
 
+export interface Gap {
+  zone: string;
+  metric: Metric;
+  closedBy: string | null;
+}
+
 export interface Assessment {
   surveyId: string;
   arrivalId: string;
-  state: 'clear' | 'hold' | 'reviewed';
+  state: 'clear' | 'hold' | 'reviewed' | 'incomplete';
   mismatches: number;
   comparisons: Comparison[];
+  gaps: Gap[];
   clearance: Clearance | null;
 }
 
@@ -37,15 +44,21 @@ export class Conservation {
       .all(arrivalId);
     const previous = new Map(baseline.map(row => [readingKey(String(row.zone), row.metric as Metric), Number(row.value)]));
     const observed = new Map(survey.readings.map(row => [readingKey(row.zone, row.metric), row.value]));
-    const comparisons = this.catalogue.zones(survey.objectId).map(({ zone, metric, tolerance }) => {
+    const comparisons: Comparison[] = [];
+    const gaps: Gap[] = [];
+    for (const { zone, metric, tolerance } of this.catalogue.zones(survey.objectId)) {
       const key = readingKey(zone, metric);
       const before = previous.get(key);
+      if (before === undefined) {
+        throw new DeskFault('conflict', `arrival survey must cover ${key}`);
+      }
       const after = observed.get(key);
-      if (before === undefined || after === undefined) {
-        throw new DeskFault('conflict', `both surveys must cover ${key}`);
+      if (after === undefined) {
+        gaps.push({ zone, metric, closedBy: null });
+        continue;
       }
       const delta = after - before;
-      return {
+      comparisons.push({
         zone,
         metric,
         baseline: before,
@@ -53,10 +66,10 @@ export class Conservation {
         tolerance,
         delta,
         requiresReview: Math.abs(delta) > tolerance,
-      };
-    });
+      });
+    }
     const mismatches = comparisons.filter(row => row.requiresReview).length;
-    const state = mismatches ? 'hold' : 'clear';
+    const state = gaps.length ? 'incomplete' : mismatches ? 'hold' : 'clear';
     this.db.query.prepare('INSERT INTO assessments VALUES(?,?,?,?)')
       .run(survey.id, arrivalId, state, mismatches);
     const insert = this.db.query.prepare('INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)');
@@ -64,7 +77,66 @@ export class Conservation {
       insert.run(survey.id, row.zone, row.metric, row.baseline, row.observed, row.tolerance,
         row.delta, Number(row.requiresReview));
     }
-    return { surveyId: survey.id, arrivalId, state, mismatches, comparisons, clearance: null };
+    const openGap = this.db.query.prepare('INSERT INTO gaps(survey_id,zone,metric) VALUES(?,?,?)');
+    for (const gap of gaps) {
+      openGap.run(survey.id, gap.zone, gap.metric);
+    }
+    return { surveyId: survey.id, arrivalId, state, mismatches, comparisons, gaps, clearance: null };
+  }
+
+  applySupplement(survey: DecodedSurvey, originId: string): Assessment {
+    const assessment = this.db.query.prepare(
+      'SELECT arrival_id AS arrivalId,state FROM assessments WHERE survey_id=?',
+    ).get(originId);
+    if (!assessment) {
+      throw new DeskFault('missing', 'the supplemented survey has no assessment');
+    }
+    if (assessment.state !== 'incomplete') {
+      throw new DeskFault('conflict', 'the supplemented survey has no open gaps');
+    }
+    const open = new Set<string>();
+    for (const row of this.db.query.prepare(
+      'SELECT zone,metric FROM gaps WHERE survey_id=? AND closed_by IS NULL',
+    ).all(originId)) {
+      open.add(readingKey(String(row.zone), row.metric as Metric));
+    }
+    for (const reading of survey.readings) {
+      const key = readingKey(reading.zone, reading.metric);
+      if (!open.has(key)) {
+        throw new DeskFault('invalid', `supplement reading ${key} does not match an open gap`);
+      }
+    }
+    const baseline = this.db.query.prepare('SELECT zone,metric,value FROM readings WHERE id=?')
+      .all(String(assessment.arrivalId));
+    const previous = new Map(baseline.map(row => [readingKey(String(row.zone), row.metric as Metric), Number(row.value)]));
+    const policy = new Map(this.catalogue.zones(survey.objectId)
+      .map(row => [readingKey(row.zone, row.metric), row.tolerance]));
+    const insert = this.db.query.prepare('INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)');
+    const close = this.db.query.prepare('UPDATE gaps SET closed_by=? WHERE survey_id=? AND zone=? AND metric=?');
+    for (const reading of survey.readings) {
+      const key = readingKey(reading.zone, reading.metric);
+      const before = previous.get(key);
+      const tolerance = policy.get(key);
+      if (before === undefined || tolerance === undefined) {
+        throw new DeskFault('conflict', `arrival survey must cover ${key}`);
+      }
+      const delta = reading.value - before;
+      insert.run(originId, reading.zone, reading.metric, before, reading.value, tolerance,
+        delta, Number(Math.abs(delta) > tolerance));
+      close.run(survey.id, originId, reading.zone, reading.metric);
+    }
+    const remaining = this.db.query.prepare(
+      'SELECT COUNT(*) AS open FROM gaps WHERE survey_id=? AND closed_by IS NULL',
+    ).get(originId);
+    const reviews = this.db.query.prepare(
+      'SELECT COUNT(*) AS total FROM comparisons WHERE survey_id=? AND requires_review=1',
+    ).get(originId);
+    const openCount = Number(remaining?.open ?? 0);
+    const mismatches = Number(reviews?.total ?? 0);
+    const state = openCount ? 'incomplete' : mismatches ? 'hold' : 'clear';
+    this.db.query.prepare('UPDATE assessments SET state=?, mismatches=? WHERE survey_id=?')
+      .run(state, mismatches, originId);
+    return this.get(originId);
   }
 
   recordClearance(surveyId: string, input: Clearance): Assessment {
@@ -96,9 +168,13 @@ export class Conservation {
         throw new DeskFault('conflict', 'loan no longer accepts review decisions');
       }
       const newest = this.db.query.prepare(
-        "SELECT id FROM surveys WHERE object_id=? AND phase='return' ORDER BY observed_at DESC LIMIT 1",
+        "SELECT id FROM surveys WHERE object_id=? AND phase='return' AND supplements IS NULL ORDER BY observed_at DESC LIMIT 1",
       ).get(loan.id);
-      if (newest?.id !== surveyId || assessment.state !== 'hold' || input.decidedAt < Number(survey.observed_at)) {
+      const lastEvidence = this.db.query.prepare(
+        'SELECT MAX(observed_at) AS last FROM surveys WHERE id=? OR supplements=?',
+      ).get(surveyId, surveyId);
+      const evidenceAt = Number(lastEvidence?.last ?? survey.observed_at);
+      if (newest?.id !== surveyId || assessment.state !== 'hold' || input.decidedAt < evidenceAt) {
         throw new DeskFault('conflict', 'clearance requires the latest held survey and an eligible time');
       }
       this.db.query.prepare('INSERT INTO clearances VALUES(?,?,?,?,?)')
@@ -118,8 +194,15 @@ export class Conservation {
     const comparisons = this.db.query.prepare(`SELECT zone,metric,baseline,observed,tolerance,delta,
       requires_review AS requiresReview FROM comparisons WHERE survey_id=? ORDER BY zone,metric`)
       .all(surveyId).map(item => ({ ...item, requiresReview: item.requiresReview === 1 })) as unknown as Comparison[];
+    const gaps = this.db.query.prepare(`SELECT zone,metric,closed_by AS closedBy FROM gaps
+      WHERE survey_id=? ORDER BY zone,metric`).all(surveyId)
+      .map(item => ({
+        zone: String(item.zone),
+        metric: item.metric as Metric,
+        closedBy: item.closedBy === null || item.closedBy === undefined ? null : String(item.closedBy),
+      }));
     const clearance = this.db.query.prepare(`SELECT reviewer,institution,evidence,decided_at AS decidedAt
       FROM clearances WHERE survey_id=?`).get(surveyId) as unknown as Clearance | undefined;
-    return { ...row, comparisons, clearance: clearance ?? null } as unknown as Assessment;
+    return { ...row, comparisons, gaps, clearance: clearance ?? null } as unknown as Assessment;
   }
 }

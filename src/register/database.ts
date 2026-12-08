@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS surveys (
   phase TEXT NOT NULL CHECK(phase IN ('arrival','return')),
   observed_at INTEGER NOT NULL,
   fingerprint TEXT NOT NULL,
-  packet BLOB NOT NULL
+  packet BLOB NOT NULL,
+  supplements TEXT REFERENCES surveys(id)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS one_arrival ON surveys(object_id) WHERE phase='arrival';
 CREATE INDEX IF NOT EXISTS survey_timeline ON surveys(object_id, phase, observed_at);
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS readings (
 CREATE TABLE IF NOT EXISTS assessments (
   survey_id TEXT PRIMARY KEY REFERENCES surveys(id),
   arrival_id TEXT NOT NULL REFERENCES surveys(id),
-  state TEXT NOT NULL CHECK(state IN ('clear','hold','reviewed')),
+  state TEXT NOT NULL CHECK(state IN ('clear','hold','reviewed','incomplete')),
   mismatches INTEGER NOT NULL CHECK(mismatches >= 0)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS comparisons (
@@ -76,6 +77,13 @@ CREATE TABLE IF NOT EXISTS clearances (
   evidence TEXT NOT NULL,
   decided_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS gaps (
+  survey_id TEXT NOT NULL REFERENCES assessments(survey_id),
+  zone TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  closed_by TEXT REFERENCES surveys(id),
+  PRIMARY KEY(survey_id, zone, metric)
+) STRICT;
 CREATE TABLE IF NOT EXISTS handoffs (
   id TEXT PRIMARY KEY,
   request_sha TEXT NOT NULL,
@@ -92,7 +100,7 @@ CREATE TABLE IF NOT EXISTS actions (
   action_time INTEGER NOT NULL
 ) STRICT;`;
 
-const schemaVersion = 1;
+const schemaVersion = 2;
 
 export class CollectionDatabase {
   readonly query: DatabaseSync;

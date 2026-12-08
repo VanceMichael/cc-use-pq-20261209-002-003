@@ -167,7 +167,7 @@ export class Catalogue {
         throw new DeskFault('invalid', `reading ${key} exceeds calibration range`);
       }
     }
-    if (expected.size) {
+    if (expected.size && survey.phase === 'arrival') {
       throw new DeskFault('invalid', `survey is missing ${[...expected].join(', ')}`);
     }
   }
